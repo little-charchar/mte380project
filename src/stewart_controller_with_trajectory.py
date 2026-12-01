@@ -4,6 +4,8 @@ import json
 import serial
 import time
 import math
+import os
+import glob
 from threading import Thread
 import queue
 
@@ -20,19 +22,22 @@ SERVO_TRIM = [8.0, 0.0, 0.0]        # Nudge by +/- 1.0 to 4.0 deg if one corner 
 MIN_SERVO_ANGLE = 55                # Must match MIN_SAFE_ANGLE in Arduino
 MAX_SERVO_ANGLE = 85                # Must match MAX_SAFE_ANGLE in Arduino
 
-# 2. Starting PID Gains (Also adjustable live via OpenCV sliders)
-DEFAULT_KP = 0.61
-DEFAULT_KI = 0.0
-DEFAULT_KD = 0.5
-MAX_TILT_DEG = 4.0
+# 2. Circle PID & Feedforward Gains (Adjustable live via OpenCV sliders x100)
+DEFAULT_KP = 1.00
+DEFAULT_KI = 0.10
+DEFAULT_KD = 0.70
+DEFAULT_KV = 0.35                  # Friction feedforward tilt per (cm/s) along circle tangent
+CENTRIPETAL_TILT_DEG = 0.45         # Constant inward tilt (deg) to curve the ball & round out corners
+CENTER_HOLD_GAINS = (0.6, 0.1, 0.6) # Proven gains used when parked at center ('0' mode)
+MAX_TILT_DEG = 4.5
 
-DEADBAND_CM = 0.65                   # Ignore tiny position errors within 0.5 cm of center
-MIN_ANGLE_CHANGE = 0.0              # Don't move servos unless angle changes by >= 0.3 deg
+DEADBAND_CM = 0.4                   # Ignore tiny position errors within 0.4 cm of center
+MIN_ANGLE_CHANGE = 0                # Don't move servos unless angle changes by >= 0 deg
 
-# Mouse-Drawn Trajectory Settings
-TRAJ_SPEED_CM_S = 2.2               # Speed the target moves along your drawn line (cm/s)
-TRAJ_RAMP_SEC = 1.5                 # Seconds to smoothly blend from current ball pos onto the path
-KV_FEEDFORWARD = 0.18               # Extra tilt (deg) per (cm/s) along path tangent to overcome friction
+# Circular Trajectory Settings (Press 't' to start, '0' to return to center)
+CIRCLE_RADIUS_CM = 3.5              # Radius of the set circle (cm)
+TRAJ_SPEED_CM_S = 3.25               # Tangential speed along the circle (cm/s)
+TRAJ_RAMP_SEC = 2.0                 # Seconds to smoothly blend from current ball pos onto the circle
 
 # 3. Axis Direction Signs (Flip to -1.0 or 1.0 if an axis tilts the wrong way)
 SIGN_Y_AXIS = -1.0                  # Controls front/back tilt (from camera Y)
@@ -160,7 +165,6 @@ def detect_ball_xy(frame):
         M = cv2.moments(c)
 
         if radius > MIN_BALL_RADIUS and M["m00"] > 0:
-            # Sub-pixel centroid (much smoother than enclosing circle center)
             cx = M["m10"] / M["m00"]
             cy = M["m01"] / M["m00"]
 
@@ -177,7 +181,7 @@ def detect_ball_xy(frame):
 
 
 # ---------------------------------------------------------
-# Main Controller with Velocity-Damped PID & Mouse Trajectory
+# Main Controller with Circle Trajectory
 # ---------------------------------------------------------
 class CoursePlateController:
     def __init__(self, config_file="config.json"):
@@ -197,6 +201,7 @@ class CoursePlateController:
         self.Kp = DEFAULT_KP
         self.Ki = DEFAULT_KI
         self.Kd = DEFAULT_KD
+        self.Kv = DEFAULT_KV
 
         self.smooth_pos_x = None
         self.smooth_pos_y = None
@@ -215,25 +220,28 @@ class CoursePlateController:
         self.prev_pos_y = None
         self.vel_filtered_x = 0.0
         self.vel_filtered_y = 0.0
-        self.stiction_boost_deg = 0.0
 
-        # Mouse-drawn trajectory state
-        self.custom_waypoints = None
-        self.custom_closed = False
+        # Circle trajectory state (toggled with 't' / '0')
+        self.circle_active = False
         self.traj_start_time = 0.0
         self.traj_start_pos = (0.0, 0.0)
-        self.drawn_points_px = []
-        self.is_drawing = False
+        self.ball_present = False
 
         self.position_queue = queue.Queue(maxsize=1)
         self.running = False
         self.latest_vis_frame = None
 
     def connect_serial(self):
+        port = self.config['servo']['port']
+        if not os.path.exists(port):
+            detected = sorted(glob.glob("/dev/cu.usbmodem*"))
+            if detected:
+                port = detected[0]
+
         try:
-            self.ser = serial.Serial(self.config['servo']['port'], self.config['servo']['baud'], timeout=0.05)
+            self.ser = serial.Serial(port, self.config['servo']['baud'], timeout=0.05)
             time.sleep(2.0)
-            print(f"[SERVO] Connected to Arduino Mega on {self.config['servo']['port']}")
+            print(f"[SERVO] Connected to Arduino Mega on {port}")
             return True
         except Exception as e:
             print(f"[SERVO] Serial error: {e}. Running in simulation mode.")
@@ -256,82 +264,54 @@ class CoursePlateController:
             except Exception:
                 pass
 
-    def set_custom_trajectory(self, waypoints_m, closed=True):
-        self.custom_closed = closed
+    def start_circle_trajectory(self):
+        self.circle_active = True
         self.traj_start_time = time.time()
-        sx = self.smooth_pos_x if self.smooth_pos_x is not None else 0.0
-        sy = self.smooth_pos_y if self.smooth_pos_y is not None else 0.0
+        sx = self.smooth_pos_x if self.smooth_pos_x is not None else self.setpoint_x
+        sy = self.smooth_pos_y if self.smooth_pos_y is not None else self.setpoint_y
         self.traj_start_pos = (sx, sy)
         self.integral_x = 0.0
         self.integral_y = 0.0
-        self.custom_waypoints = np.array(waypoints_m, dtype=float)
-        print(f"[TRAJ] Custom trajectory active ({len(waypoints_m)} pts, closed={closed})")
+        print(f"[TRAJ] Circle trajectory started (r={CIRCLE_RADIUS_CM} cm, v={TRAJ_SPEED_CM_S} cm/s)")
 
-    def clear_trajectory(self):
-        self.custom_waypoints = None
-        self.drawn_points_px = []
+    def stop_circle_trajectory(self):
+        self.circle_active = False
         self.integral_x = 0.0
         self.integral_y = 0.0
-        print("[TRAJ] Cleared path - returned to center hold")
+        print("[TRAJ] Stopped circle - returned to center hold")
 
-    def get_trajectory_target(self):
-        pts = self.custom_waypoints
-        if pts is None or len(pts) < 2:
-            return self.setpoint_x, self.setpoint_y, 0.0, 0.0
+    def get_circle_target(self):
+        if not self.circle_active:
+            return self.setpoint_x, self.setpoint_y, 0.0, 0.0, 0.0
 
-        path = np.vstack([pts, pts[0]]) if self.custom_closed else pts
-        seg_lengths = np.hypot(np.diff(path[:, 0]), np.diff(path[:, 1]))
-        cum_dist = np.concatenate([[0.0], np.cumsum(seg_lengths)])
-        total_len = cum_dist[-1]
-
-        if total_len < 0.0005:
-            return float(path[0, 0]), float(path[0, 1]), 0.0, 0.0
-
-        speed_m_s = TRAJ_SPEED_CM_S * 0.01
+        radius_m = CIRCLE_RADIUS_CM * 0.01
+        omega = TRAJ_SPEED_CM_S / CIRCLE_RADIUS_CM
         elapsed = time.time() - self.traj_start_time
-        dist = (elapsed * speed_m_s) % total_len if self.custom_closed else min(elapsed * speed_m_s, total_len)
+        theta = omega * elapsed
 
-        raw_x = float(np.interp(dist, cum_dist, path[:, 0]))
-        raw_y = float(np.interp(dist, cum_dist, path[:, 1]))
+        raw_x = self.setpoint_x + radius_m * math.cos(theta)
+        raw_y = self.setpoint_y + radius_m * math.sin(theta)
+        raw_vx_cms = -TRAJ_SPEED_CM_S * math.sin(theta)
+        raw_vy_cms = TRAJ_SPEED_CM_S * math.cos(theta)
 
-        # Tangent velocity along path (returned in cm/s to match PID velocity units)
-        ds = 0.0005
-        d_next = (dist + ds) % total_len if self.custom_closed else min(dist + ds, total_len)
-        nx = float(np.interp(d_next, cum_dist, path[:, 0]))
-        ny = float(np.interp(d_next, cum_dist, path[:, 1]))
-        step = np.hypot(nx - raw_x, ny - raw_y)
-
-        if step > 1e-6 and (self.custom_closed or dist < total_len - ds):
-            raw_vx_cms = TRAJ_SPEED_CM_S * (nx - raw_x) / step
-            raw_vy_cms = TRAJ_SPEED_CM_S * (ny - raw_y) / step
-        else:
-            raw_vx_cms, raw_vy_cms = 0.0, 0.0
-
-        # Smoothly blend from the ball's current position onto the drawn path
         blend = min(1.0, elapsed / TRAJ_RAMP_SEC)
         sx, sy = self.traj_start_pos
         target_x_m = (1.0 - blend) * sx + blend * raw_x
         target_y_m = (1.0 - blend) * sy + blend * raw_y
-        target_vx_cms = blend * raw_vx_cms
-        target_vy_cms = blend * raw_vy_cms
-
-        return target_x_m, target_y_m, target_vx_cms, target_vy_cms
+        return target_x_m, target_y_m, blend * raw_vx_cms, blend * raw_vy_cms, blend
 
     def update_pid_2d(self, pos_x, pos_y, dt=0.033):
-        # 1. Minimal position smoothing (0.85 new / 0.15 old) to prevent reversal lag
         if self.smooth_pos_x is None:
             self.smooth_pos_x, self.smooth_pos_y = pos_x, pos_y
         else:
             self.smooth_pos_x = 0.85 * pos_x + 0.15 * self.smooth_pos_x
             self.smooth_pos_y = 0.85 * pos_y + 0.15 * self.smooth_pos_y
 
-        target_x_m, target_y_m, target_vx_cms, target_vy_cms = self.get_trajectory_target()
-        is_tracking_path = self.custom_waypoints is not None
+        target_x_m, target_y_m, target_vx_cms, target_vy_cms, blend = self.get_circle_target()
 
         err_x = (target_x_m - self.smooth_pos_x) * 100.0
         err_y = (target_y_m - self.smooth_pos_y) * 100.0
 
-        # 2. Compute velocity (cm/s)
         if self.prev_pos_x is None or self.prev_pos_y is None:
             raw_vx, raw_vy = 0.0, 0.0
         else:
@@ -341,26 +321,48 @@ class CoursePlateController:
         self.prev_pos_x = self.smooth_pos_x
         self.prev_pos_y = self.smooth_pos_y
 
-        self.vel_filtered_x = 0.35 * raw_vx + 0.65 * self.vel_filtered_x
-        self.vel_filtered_y = 0.35 * raw_vy + 0.65 * self.vel_filtered_y
+        if self.circle_active:
+            kp, ki, kd = self.Kp, self.Ki, self.Kd
+            self.vel_filtered_x = 0.65 * raw_vx + 0.35 * self.vel_filtered_x
+            self.vel_filtered_y = 0.65 * raw_vy + 0.35 * self.vel_filtered_y
 
-        dist_cm = math.hypot(err_x, err_y)
-        speed_cms = math.hypot(self.vel_filtered_x, self.vel_filtered_y)
+            vx_err = self.vel_filtered_x - target_vx_cms
+            vy_err = self.vel_filtered_y - target_vy_cms
 
-        # Unit direction toward target (saved before soft-deadband scaling)
-        ux = (err_x / dist_cm) if dist_cm > 1e-4 else 0.0
-        uy = (err_y / dist_cm) if dist_cm > 1e-4 else 0.0
+            dx = self.smooth_pos_x - self.setpoint_x
+            dy = self.smooth_pos_y - self.setpoint_y
+            r_m = math.hypot(dx, dy)
+            if r_m > 0.005:
+                rx, ry = dx / r_m, dy / r_m
+                tx, ty = -ry, rx
+                v_rad = vx_err * rx + vy_err * ry
+                v_tan = vx_err * tx + vy_err * ty
 
-        # 3. Soft deadband when parked at center (holds learned integral trim)
-        if not is_tracking_path:
-            if dist_cm < DEADBAND_CM and speed_cms < 1.8:
-                self.stiction_boost_deg = 0.0
-                tilt_x_deg = SIGN_Y_AXIS * (self.Ki * self.integral_y)
-                tilt_y_deg = SIGN_X_AXIS * (self.Ki * self.integral_x)
-                return (
-                    math.radians(np.clip(tilt_x_deg, -MAX_TILT_DEG, MAX_TILT_DEG)),
-                    math.radians(np.clip(tilt_y_deg, -MAX_TILT_DEG, MAX_TILT_DEG)),
-                )
+                kd_rad = kd * 1.25
+                kd_tan = kd * 0.85
+                damped_vx = (kd_rad * v_rad) * rx + (kd_tan * v_tan) * tx
+                damped_vy = (kd_rad * v_rad) * ry + (kd_tan * v_tan) * ty
+
+                centrip_x = -CENTRIPETAL_TILT_DEG * blend * rx
+                centrip_y = -CENTRIPETAL_TILT_DEG * blend * ry
+            else:
+                damped_vx = kd * vx_err
+                damped_vy = kd * vy_err
+                centrip_x, centrip_y = 0.0, 0.0
+
+            ff_x_deg = self.Kv * target_vx_cms + centrip_x
+            ff_y_deg = self.Kv * target_vy_cms + centrip_y
+        else:
+            kp, ki, kd = CENTER_HOLD_GAINS
+            self.vel_filtered_x = 0.8 * raw_vx + 0.2 * self.vel_filtered_x
+            self.vel_filtered_y = 0.8 * raw_vy + 0.2 * self.vel_filtered_y
+
+            dist_cm = math.hypot(err_x, err_y)
+            speed_cms = math.hypot(self.vel_filtered_x, self.vel_filtered_y)
+            if dist_cm < DEADBAND_CM and speed_cms < 0.8:
+                self.integral_x = 0.0
+                self.integral_y = 0.0
+                return 0.0, 0.0
 
             if dist_cm < DEADBAND_CM * 2.0:
                 scale = max(0.0, (dist_cm - DEADBAND_CM) / DEADBAND_CM)
@@ -370,80 +372,19 @@ class CoursePlateController:
                     self.vel_filtered_x = 0.0
                     self.vel_filtered_y = 0.0
 
-        # 4. Anti-stiction boost: ramp up extra tilt if ball stops outside target, fade once rolling
-        min_active_dist = 0.6 if is_tracking_path else DEADBAND_CM
-        if dist_cm >= min_active_dist and speed_cms < 0.8:
-            # Ramp +1.8 deg/sec while stuck (capped at +2.0 deg extra tilt)
-            self.stiction_boost_deg = min(self.stiction_boost_deg + 1.8 * dt, 2.0)
-        elif speed_cms > 1.2 or dist_cm < min_active_dist:
-            # Drop boost quickly once static friction breaks so the ball doesn't overshoot
-            self.stiction_boost_deg = max(0.0, self.stiction_boost_deg - 8.0 * dt)
-
-        boost_x_deg = self.stiction_boost_deg * ux
-        boost_y_deg = self.stiction_boost_deg * uy
-
-        # 5. Damping
-        vx, vy = self.vel_filtered_x, self.vel_filtered_y
-        if is_tracking_path:
-            damped_vx = self.Kd * (vx - 0.5 * target_vx_cms)
-            damped_vy = self.Kd * (vy - 0.5 * target_vy_cms)
-            ff_x_deg = KV_FEEDFORWARD * target_vx_cms
-            ff_y_deg = KV_FEEDFORWARD * target_vy_cms
-        else:
+            damped_vx = kd * self.vel_filtered_x
+            damped_vy = kd * self.vel_filtered_y
             ff_x_deg, ff_y_deg = 0.0, 0.0
-            if dist_cm > DEADBAND_CM:
-                rx, ry = -ux, -uy
-                tx, ty = -ry, rx
 
-                v_rad = vx * rx + vy * ry
-                v_tan = vx * tx + vy * ty
+        self.integral_x = np.clip(self.integral_x + err_x * dt, -12.0, 12.0)
+        self.integral_y = np.clip(self.integral_y + err_y * dt, -12.0, 12.0)
 
-                kd_rad = (self.Kd * 1.3) if v_rad > 0 else (self.Kd * 0.7)
-
-                damped_vx = (kd_rad * v_rad * rx) + (self.Kd * v_tan * tx)
-                damped_vy = (kd_rad * v_rad * ry) + (self.Kd * v_tan * ty)
-            else:
-                damped_vx = self.Kd * vx
-                damped_vy = self.Kd * vy
-
-        self.integral_x = np.clip(self.integral_x + err_x * dt, -15.0, 15.0)
-        self.integral_y = np.clip(self.integral_y + err_y * dt, -15.0, 15.0)
-
-        tilt_x_deg = SIGN_Y_AXIS * (self.Kp * err_y + self.Ki * self.integral_y - damped_vy + ff_y_deg + boost_y_deg)
-        tilt_y_deg = SIGN_X_AXIS * (self.Kp * err_x + self.Ki * self.integral_x - damped_vx + ff_x_deg + boost_x_deg)
+        tilt_x_deg = SIGN_Y_AXIS * (kp * err_y + ki * self.integral_y - damped_vy + ff_y_deg)
+        tilt_y_deg = SIGN_X_AXIS * (kp * err_x + ki * self.integral_x - damped_vx + ff_x_deg)
 
         tilt_x_rad = math.radians(np.clip(tilt_x_deg, -MAX_TILT_DEG, MAX_TILT_DEG))
         tilt_y_rad = math.radians(np.clip(tilt_y_deg, -MAX_TILT_DEG, MAX_TILT_DEG))
         return tilt_x_rad, tilt_y_rad
-
-    def on_mouse(self, event, x, y, flags, param):
-        # Right-click (two-finger tap on Mac) anywhere on the video -> instant reset to center
-        if event == cv2.EVENT_RBUTTONDOWN:
-            self.is_drawing = False
-            self.clear_trajectory()
-            return
-
-        if event == cv2.EVENT_LBUTTONDOWN:
-            self.is_drawing = True
-            self.drawn_points_px = [(x, y)]
-        elif event == cv2.EVENT_MOUSEMOVE and self.is_drawing:
-            if np.hypot(x - self.drawn_points_px[-1][0], y - self.drawn_points_px[-1][1]) > 8:
-                self.drawn_points_px.append((x, y))
-        elif event == cv2.EVENT_LBUTTONUP and self.is_drawing:
-            self.is_drawing = False
-            # Require a real drag (at least 5 points); a click or slight twitch resets to center
-            if len(self.drawn_points_px) >= 5:
-                w = self.config['camera']['frame_width']
-                h = self.config['camera']['frame_height']
-                pts_m = [
-                    (((px - w / 2.0) / (w / 2.0)) * self.scale_factor_x,
-                     ((py - h / 2.0) / (h / 2.0)) * self.scale_factor_y)
-                    for px, py in self.drawn_points_px
-                ]
-                closed = np.hypot(pts_m[-1][0] - pts_m[0][0], pts_m[-1][1] - pts_m[0][1]) < 0.015
-                self.set_custom_trajectory(pts_m, closed=closed)
-            else:
-                self.clear_trajectory()
 
     def camera_thread(self):
         cap = cv2.VideoCapture(self.config['camera']['index'], cv2.CAP_AVFOUNDATION)
@@ -482,6 +423,7 @@ class CoursePlateController:
                 last_t = now
 
                 if pos_x is None or pos_y is None:
+                    self.ball_present = False
                     self.integral_x = 0.0
                     self.integral_y = 0.0
                     self.prev_pos_x = None
@@ -490,11 +432,16 @@ class CoursePlateController:
                     self.smooth_pos_y = None
                     self.vel_filtered_x = 0.0
                     self.vel_filtered_y = 0.0
-                    self.stiction_boost_deg = 0.0
 
                     motor_angles = self.ik.solve(0.0, 0.0)
                     self.send_angles(motor_angles, force=True)
                 else:
+                    if not self.ball_present:
+                        self.ball_present = True
+                        if self.circle_active:
+                            self.traj_start_time = now
+                            self.traj_start_pos = (pos_x, pos_y)
+
                     tilt_x, tilt_y = self.update_pid_2d(pos_x, pos_y, dt)
                     motor_angles = self.ik.solve(tilt_x, tilt_y)
                     self.send_angles(motor_angles)
@@ -511,17 +458,19 @@ class CoursePlateController:
 
     def setup_cv_gui(self):
         cv2.namedWindow("Stewart Platform Tracking")
-        cv2.setMouseCallback("Stewart Platform Tracking", self.on_mouse)
-        cv2.createTrackbar("Kp (x10)", "Stewart Platform Tracking", int(self.Kp * 10), 100, lambda x: None)
-        cv2.createTrackbar("Ki (x10)", "Stewart Platform Tracking", int(self.Ki * 10), 50, lambda x: None)
-        cv2.createTrackbar("Kd (x10)", "Stewart Platform Tracking", int(self.Kd * 10), 50, lambda x: None)
+        # Short trackbar labels so macOS displays both label and integer value (x100)
+        cv2.createTrackbar("Kp", "Stewart Platform Tracking", int(round(self.Kp * 100)), 250, lambda x: None)
+        cv2.createTrackbar("Ki", "Stewart Platform Tracking", int(round(self.Ki * 100)), 100, lambda x: None)
+        cv2.createTrackbar("Kd", "Stewart Platform Tracking", int(round(self.Kd * 100)), 200, lambda x: None)
+        cv2.createTrackbar("FF", "Stewart Platform Tracking", int(round(self.Kv * 100)), 150, lambda x: None)
         cv2.createTrackbar("Target X", "Stewart Platform Tracking", 50, 100, lambda x: None)
         cv2.createTrackbar("Target Y", "Stewart Platform Tracking", 50, 100, lambda x: None)
 
     def poll_cv_gui(self):
-        self.Kp = cv2.getTrackbarPos("Kp (x10)", "Stewart Platform Tracking") / 10.0
-        self.Ki = cv2.getTrackbarPos("Ki (x10)", "Stewart Platform Tracking") / 10.0
-        self.Kd = cv2.getTrackbarPos("Kd (x10)", "Stewart Platform Tracking") / 10.0
+        self.Kp = cv2.getTrackbarPos("Kp", "Stewart Platform Tracking") / 100.0
+        self.Ki = cv2.getTrackbarPos("Ki", "Stewart Platform Tracking") / 100.0
+        self.Kd = cv2.getTrackbarPos("Kd", "Stewart Platform Tracking") / 100.0
+        self.Kv = cv2.getTrackbarPos("FF", "Stewart Platform Tracking") / 100.0
 
         raw_tx = cv2.getTrackbarPos("Target X", "Stewart Platform Tracking")
         raw_ty = cv2.getTrackbarPos("Target Y", "Stewart Platform Tracking")
@@ -529,7 +478,7 @@ class CoursePlateController:
         self.setpoint_y = (raw_ty - 50) / 1000.0
 
     def run(self):
-        print("[INFO] Starting Stewart Platform Controller (Drag mouse to draw path, '0' to clear, 'q' to exit)...")
+        print("[INFO] Starting Stewart Platform Controller ('t' for circle, '0' to center, 'q' to exit)...")
         self.running = True
         self.setup_cv_gui()
 
@@ -543,14 +492,27 @@ class CoursePlateController:
             if self.latest_vis_frame is not None:
                 frame_to_show = self.latest_vis_frame.copy()
 
-                if len(self.drawn_points_px) > 1:
-                    cv2.polylines(frame_to_show, [np.array(self.drawn_points_px, dtype=np.int32)],
-                                  self.custom_closed, (255, 200, 0), 2)
+                # Live HUD readout of exact slider values on the video feed
+                if self.circle_active:
+                    hud_text = f"CIRCLE | Kp:{self.Kp:.2f} Ki:{self.Ki:.2f} Kd:{self.Kd:.2f} FF:{self.Kv:.2f}"
+                    hud_color = (0, 255, 255)
+                else:
+                    hud_text = f"CENTER | Circle Gains -> Kp:{self.Kp:.2f} Ki:{self.Ki:.2f} Kd:{self.Kd:.2f} FF:{self.Kv:.2f}"
+                    hud_color = (220, 220, 220)
+                cv2.putText(frame_to_show, hud_text, (10, 58),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, hud_color, 2)
 
-                if self.custom_waypoints is not None:
-                    tx_m, ty_m, _, _ = self.get_trajectory_target()
+                if self.circle_active:
                     w = self.config['camera']['frame_width']
                     h = self.config['camera']['frame_height']
+                    cx_px = int((self.setpoint_x / self.scale_factor_x) * (w / 2.0) + (w / 2.0))
+                    cy_px = int((self.setpoint_y / self.scale_factor_y) * (h / 2.0) + (h / 2.0))
+                    r_m = CIRCLE_RADIUS_CM * 0.01
+                    rx_px = int((r_m / self.scale_factor_x) * (w / 2.0))
+                    ry_px = int((r_m / self.scale_factor_y) * (h / 2.0))
+                    cv2.ellipse(frame_to_show, (cx_px, cy_px), (rx_px, ry_px), 0, 0, 360, (255, 200, 0), 2)
+
+                    tx_m, ty_m, _, _, _ = self.get_circle_target()
                     target_px_x = int((tx_m / self.scale_factor_x) * (w / 2.0) + (w / 2.0))
                     target_px_y = int((ty_m / self.scale_factor_y) * (h / 2.0) + (h / 2.0))
                     cv2.circle(frame_to_show, (target_px_x, target_px_y), 6, (0, 165, 255), -1)
@@ -560,8 +522,10 @@ class CoursePlateController:
             key = cv2.waitKey(20) & 0xFF
             if key == ord('q'):
                 break
+            elif key in (ord('t'), ord('T')):
+                self.start_circle_trajectory()
             elif key == ord('0'):
-                self.clear_trajectory()
+                self.stop_circle_trajectory()
 
         self.running = False
         cv2.destroyAllWindows()

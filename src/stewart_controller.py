@@ -10,7 +10,7 @@ import queue
 # =========================================================
 # TUNING SETTINGS
 # =========================================================
-USB_PORT = "/dev/cu.usbmodem11401"   # Run `ls /dev/cu.usb*` in terminal to check
+USB_PORT = "/dev/cu.usbmodem1401"   # Run `ls /dev/cu.usb*` in terminal to check
 BAUD_RATE = 115200
 CAMERA_INDEX = 0
 
